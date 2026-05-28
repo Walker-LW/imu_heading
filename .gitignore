@@ -1,0 +1,21 @@
+# 编译产物
+build/
+devel/
+*.o
+*.so
+
+# Python 缓存与环境
+__pycache__/
+*.pyc
+.env
+venv/
+anaconda3/
+
+# 数据集与模型权重 (防止大文件导致 push 失败)
+*.bag
+*.pcd
+*.ply
+*.pt
+*.pth
+weights/
+data/
