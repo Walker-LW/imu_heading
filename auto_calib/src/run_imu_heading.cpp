@@ -14,7 +14,10 @@ const char usage[] = "\t./bin/run_imu_heading method_id <data_dir>\n"
                      "example:\n\t"
                      "./bin/run_imu_heading 1 ./data\n"
                      "Note: [method_id=1]drives in straight\n"
-                     "Note: [method_id=2]free drive";
+                     "Note: [method_id=2]free drive\n"
+                     "Note: [method_id=3]acceleration yaw calibration\n"
+                     "Note: [method_id=4]gravity-aligned acceleration yaw "
+                     "calibration";
 
 int main(int argc, char **argv) {
   if (argc < 3) {
@@ -22,19 +25,21 @@ int main(int argc, char **argv) {
     return 1;
   }
   int method_id = std::stod(argv[1]);
-  if (method_id != 1 && method_id != 2) {
+  if (method_id != 1 && method_id != 2 && method_id != 3 && method_id != 4) {
     std::cerr << "invalid imu heading method_id." << std::endl;
     return 1;
   }
   std::string input_csv_dir = argv[2];
   std::string output_dir;
+  std::string input_file_name =
+      method_id == 3 || method_id == 4 ? "imu-raw.csv" : "novatel-utm.csv";
   /* check and create output directory of imu heading calibration */
   if (input_csv_dir.rfind('/') != input_csv_dir.size() - 1) {
     output_dir = input_csv_dir + "/" + "calibration/";
-    input_csv_dir = input_csv_dir + "/" + "novatel-utm.csv";
+    input_csv_dir = input_csv_dir + "/" + input_file_name;
   } else {
     output_dir = input_csv_dir + "calibration/";
-    input_csv_dir = input_csv_dir + "novatel-utm.csv";
+    input_csv_dir = input_csv_dir + input_file_name;
   }
   if (opendir(output_dir.c_str()) == nullptr) {
     char command[1024];
@@ -43,7 +48,9 @@ int main(int argc, char **argv) {
     printf("Create dir: %s\n", output_dir.c_str());
   }
   ImuHeading headingCalib(input_csv_dir, output_dir);
-  headingCalib.Calibrate(method_id);
+  if (!headingCalib.Calibrate(method_id)) {
+    return 1;
+  }
 
   return 0;
 }

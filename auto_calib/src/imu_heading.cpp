@@ -12,6 +12,7 @@
 #include <iomanip>
 #include <iostream>
 #include <jsoncpp/json/json.h>
+#include <limits>
 #include <sstream>
 #include <stdio.h>
 #include <string>
@@ -20,6 +21,95 @@
 #include "utils/GPS_time.h"
 #include "utils/Ransac_fitline.h"
 #include "utils/common.h"
+
+namespace {
+// Slider defaults: 1000 Hz IMU, 0.5~1.5 m/s^2 triangular acceleration.
+constexpr int kMinStaticSampleNum = 1000;       // 1 s at 1000 Hz
+constexpr int kMinMovingSampleNum = 1000;       // 1 s total valid motion
+constexpr int kMinSignedMovingSampleNum = 500;  // 0.5 s for each accel sign
+constexpr double kMinHorizontalAccel = 0.25;    // m/s^2
+constexpr double kMaxHorizontalAccel = 2.0;     // m/s^2
+constexpr double kMaxGyroNorm = 0.05;           // rad/s, about 2.9 deg/s
+constexpr double kMaxDirectionDiffRad = 2.0 / 180.0 * M_PI;
+constexpr double kMaxYawStdRad = 3.0 / 180.0 * M_PI;
+constexpr double kMinVectorNorm = 1e-6;
+
+double NormalizeAngle(double angle) {
+  while (angle > M_PI) {
+    angle -= 2.0 * M_PI;
+  }
+  while (angle <= -M_PI) {
+    angle += 2.0 * M_PI;
+  }
+  return angle;
+}
+
+double AngleDistance(double lhs, double rhs) {
+  return fabs(NormalizeAngle(lhs - rhs));
+}
+
+double CircularMean(const std::vector<double> &angles) {
+  double sin_sum = 0.0;
+  double cos_sum = 0.0;
+  for (size_t i = 0; i < angles.size(); ++i) {
+    sin_sum += sin(angles[i]);
+    cos_sum += cos(angles[i]);
+  }
+  return atan2(sin_sum, cos_sum);
+}
+
+double CircularStd(const std::vector<double> &angles, double mean) {
+  if (angles.empty()) {
+    return std::numeric_limits<double>::infinity();
+  }
+  double square_sum = 0.0;
+  for (size_t i = 0; i < angles.size(); ++i) {
+    const double diff = NormalizeAngle(angles[i] - mean);
+    square_sum += diff * diff;
+  }
+  return sqrt(square_sum / static_cast<double>(angles.size()));
+}
+
+void ParseAccelSign(const std::string &input, int &sign) {
+  const double value = std::stod(input);
+  if (value > 0.5) {
+    sign = 1;
+  } else if (value < -0.5) {
+    sign = -1;
+  } else {
+    sign = 0;
+  }
+}
+
+bool BuildGravityAlignedHorizontalFrame(const Eigen::Vector3d &gravity,
+                                        Eigen::Vector3d &horizontal_x,
+                                        Eigen::Vector3d &horizontal_y) {
+  const double gravity_norm = gravity.norm();
+  if (gravity_norm < kMinVectorNorm) {
+    return false;
+  }
+  const Eigen::Vector3d vertical = gravity / gravity_norm;
+  Eigen::Vector3d imu_x(1.0, 0.0, 0.0);
+  horizontal_x = imu_x - vertical * imu_x.dot(vertical);
+  double horizontal_x_norm = horizontal_x.norm();
+  if (horizontal_x_norm < kMinVectorNorm) {
+    Eigen::Vector3d imu_y(0.0, 1.0, 0.0);
+    horizontal_x = imu_y - vertical * imu_y.dot(vertical);
+    horizontal_x_norm = horizontal_x.norm();
+  }
+  if (horizontal_x_norm < kMinVectorNorm) {
+    return false;
+  }
+  horizontal_x = horizontal_x / horizontal_x_norm;
+  horizontal_y = vertical.cross(horizontal_x);
+  const double horizontal_y_norm = horizontal_y.norm();
+  if (horizontal_y_norm < kMinVectorNorm) {
+    return false;
+  }
+  horizontal_y = horizontal_y / horizontal_y_norm;
+  return true;
+}
+} // namespace
 
 class NovAtelEnuDatas {
 public:
@@ -69,6 +159,48 @@ public:
   std::vector<double> yaw_data_;
 };
 
+class RawImuDatas {
+public:
+  RawImuDatas(){};
+
+  bool add_element(const std::string &timestamp, double ax, double ay,
+                   double az, double gx, double gy, double gz,
+                   int accel_sign) {
+    timestamp_data_.push_back(timestamp);
+    ax_data_.push_back(ax);
+    ay_data_.push_back(ay);
+    az_data_.push_back(az);
+    gx_data_.push_back(gx);
+    gy_data_.push_back(gy);
+    gz_data_.push_back(gz);
+    accel_sign_data_.push_back(accel_sign);
+    return true;
+  }
+
+  void Clear() {
+    timestamp_data_.clear();
+    ax_data_.clear();
+    ay_data_.clear();
+    az_data_.clear();
+    gx_data_.clear();
+    gy_data_.clear();
+    gz_data_.clear();
+    accel_sign_data_.clear();
+  }
+
+  int Size() { return ax_data_.size(); }
+
+public:
+  std::vector<std::string> timestamp_data_;
+  std::vector<double> ax_data_;
+  std::vector<double> ay_data_;
+  std::vector<double> az_data_;
+  std::vector<double> gx_data_;
+  std::vector<double> gy_data_;
+  std::vector<double> gz_data_;
+  std::vector<int> accel_sign_data_;
+};
+
 bool LoadEnuCSVDatas(const std::string rawdata,
                      NovAtelEnuDatas &novatel_enu_datas) {
   std::ifstream ifs(rawdata);
@@ -110,8 +242,53 @@ bool LoadEnuCSVDatas(const std::string rawdata,
   return true;
 }
 
+bool LoadRawImuCSVDatas(const std::string rawdata, RawImuDatas &raw_imu_datas) {
+  std::ifstream ifs(rawdata);
+  std::string line;
+  int cnt = 0;
+  if (!ifs) {
+    std::cerr << "can not find the file: " << rawdata << "\n";
+    return false;
+  }
+
+  raw_imu_datas.Clear();
+  while (getline(ifs, line)) {
+    std::stringstream ss(line);
+    std::vector<std::string> elements;
+    std::string elem;
+    while (getline(ss, elem, ',')) {
+      elements.emplace_back(elem);
+    }
+    if (elements.size() != 8) {
+      std::cerr << "LINE " << cnt
+                << ": num of line elements error!: " << elements.size()
+                << " skip this line\n";
+      cnt++;
+      continue;
+    }
+    if (elements[0] == "timestamp") {
+      cnt++;
+      continue;
+    }
+
+    try {
+      int accel_sign = 0;
+      ParseAccelSign(elements[7], accel_sign);
+      raw_imu_datas.add_element(
+          elements[0], std::stod(elements[1]), std::stod(elements[2]),
+          std::stod(elements[3]), std::stod(elements[4]),
+          std::stod(elements[5]), std::stod(elements[6]), accel_sign);
+    } catch (const std::exception &e) {
+      std::cerr << "LINE " << cnt << ": parse failed: " << e.what()
+                << " skip this line\n";
+    }
+    cnt++;
+  }
+  return true;
+}
+
 bool ImuHeading::Calibrate(int method_id) {
-  if (method_id != 1 && method_id != 2) {
+  if (method_id != 1 && method_id != 2 && method_id != 3 && method_id != 4) {
     std::cerr << "invalid imu heading method_id." << std::endl;
     return false;
   }
@@ -121,6 +298,12 @@ bool ImuHeading::Calibrate(int method_id) {
   }
   if (method_id_ == 2) {
     return this->FreeHeading();
+  }
+  if (method_id_ == 3) {
+    return this->AccelerationYawCalibration();
+  }
+  if (method_id_ == 4) {
+    return this->AccelerationYawCalibrationGravityAligned();
   }
 
   return true;
@@ -225,6 +408,204 @@ bool ImuHeading::FreeHeading() {
 
   this->WriteToCsv();
 
+  return true;
+}
+
+bool ImuHeading::AccelerationYawCalibration() {
+  return this->RunAccelerationYawCalibration(false);
+}
+
+bool ImuHeading::AccelerationYawCalibrationGravityAligned() {
+  return this->RunAccelerationYawCalibration(true);
+}
+
+bool ImuHeading::RunAccelerationYawCalibration(bool use_gravity_aligned) {
+  RawImuDatas csv_datas;
+  if (!LoadRawImuCSVDatas(input_csv_path_, csv_datas)) {
+    std::cerr << "Load raw IMU CSV failed." << std::endl;
+    return false;
+  }
+  if (csv_datas.Size() <= 0) {
+    std::cerr << "Raw IMU CSV is empty." << std::endl;
+    return false;
+  }
+
+  Eigen::Vector3d static_acc_sum = Eigen::Vector3d::Zero();
+  int static_sample_num = 0;
+  for (int i = 0; i < csv_datas.Size(); ++i) {
+    const double gyro_norm =
+        sqrt(csv_datas.gx_data_[i] * csv_datas.gx_data_[i] +
+             csv_datas.gy_data_[i] * csv_datas.gy_data_[i] +
+             csv_datas.gz_data_[i] * csv_datas.gz_data_[i]);
+    if (csv_datas.accel_sign_data_[i] == 0 && gyro_norm <= kMaxGyroNorm) {
+      static_acc_sum += Eigen::Vector3d(csv_datas.ax_data_[i],
+                                        csv_datas.ay_data_[i],
+                                        csv_datas.az_data_[i]);
+      static_sample_num++;
+    }
+  }
+  if (static_sample_num < kMinStaticSampleNum) {
+    std::cerr << "[AccelerationYawCalibration Failed]: static sample num "
+              << static_sample_num << " < " << kMinStaticSampleNum
+              << std::endl;
+    return false;
+  }
+
+  const Eigen::Vector3d acc_static_mean =
+      static_acc_sum / static_cast<double>(static_sample_num);
+  Eigen::Vector3d horizontal_x = Eigen::Vector3d::Zero();
+  Eigen::Vector3d horizontal_y = Eigen::Vector3d::Zero();
+  if (use_gravity_aligned &&
+      !BuildGravityAlignedHorizontalFrame(acc_static_mean, horizontal_x,
+                                          horizontal_y)) {
+    std::cerr << "[AccelerationYawCalibration Failed]: build gravity-aligned "
+                 "horizontal frame failed."
+              << std::endl;
+    return false;
+  }
+  std::vector<double> yaw_base_to_imu_samples;
+  std::vector<double> yaw_base_to_imu_positive;
+  std::vector<double> yaw_base_to_imu_negative;
+  int positive_sample_num = 0;
+  int negative_sample_num = 0;
+  double horizontal_acc_sum = 0.0;
+
+  for (int i = 0; i < csv_datas.Size(); ++i) {
+    const int accel_sign = csv_datas.accel_sign_data_[i];
+    if (accel_sign == 0) {
+      continue;
+    }
+    const double gyro_norm =
+        sqrt(csv_datas.gx_data_[i] * csv_datas.gx_data_[i] +
+             csv_datas.gy_data_[i] * csv_datas.gy_data_[i] +
+             csv_datas.gz_data_[i] * csv_datas.gz_data_[i]);
+    if (gyro_norm > kMaxGyroNorm) {
+      continue;
+    }
+
+    const Eigen::Vector3d acc_raw(csv_datas.ax_data_[i], csv_datas.ay_data_[i],
+                                  csv_datas.az_data_[i]);
+    const Eigen::Vector3d linear_acc_imu = acc_raw - acc_static_mean;
+    double horizontal_acc_x = linear_acc_imu.x();
+    double horizontal_acc_y = linear_acc_imu.y();
+    if (use_gravity_aligned) {
+      horizontal_acc_x = linear_acc_imu.dot(horizontal_x);
+      horizontal_acc_y = linear_acc_imu.dot(horizontal_y);
+    }
+    const double horizontal_acc =
+        sqrt(horizontal_acc_x * horizontal_acc_x +
+             horizontal_acc_y * horizontal_acc_y);
+    if (horizontal_acc < kMinHorizontalAccel ||
+        horizontal_acc > kMaxHorizontalAccel) {
+      continue;
+    }
+
+    double yaw_base_to_imu = atan2(horizontal_acc_y, horizontal_acc_x);
+    if (accel_sign < 0) {
+      yaw_base_to_imu = NormalizeAngle(yaw_base_to_imu + M_PI);
+      negative_sample_num++;
+      yaw_base_to_imu_negative.push_back(yaw_base_to_imu);
+    } else {
+      positive_sample_num++;
+      yaw_base_to_imu_positive.push_back(yaw_base_to_imu);
+    }
+    yaw_base_to_imu_samples.push_back(yaw_base_to_imu);
+    horizontal_acc_sum += horizontal_acc;
+  }
+
+  if (static_cast<int>(yaw_base_to_imu_samples.size()) < kMinMovingSampleNum) {
+    std::cerr << "[AccelerationYawCalibration Failed]: valid moving sample num "
+              << yaw_base_to_imu_samples.size() << " < "
+              << kMinMovingSampleNum << std::endl;
+    return false;
+  }
+  if (positive_sample_num < kMinSignedMovingSampleNum ||
+      negative_sample_num < kMinSignedMovingSampleNum) {
+    std::cerr << "[AccelerationYawCalibration Failed]: positive/negative "
+                 "sample num "
+              << positive_sample_num << "/" << negative_sample_num << " < "
+              << kMinSignedMovingSampleNum << std::endl;
+    return false;
+  }
+
+  const double yaw_base_to_imu_rad = CircularMean(yaw_base_to_imu_samples);
+  const double yaw_std_rad =
+      CircularStd(yaw_base_to_imu_samples, yaw_base_to_imu_rad);
+  const double mean_horizontal_acc =
+      horizontal_acc_sum / static_cast<double>(yaw_base_to_imu_samples.size());
+
+  if (mean_horizontal_acc < kMinHorizontalAccel) {
+    std::cerr << "[AccelerationYawCalibration Failed]: mean horizontal accel "
+              << mean_horizontal_acc << " < " << kMinHorizontalAccel
+              << std::endl;
+    return false;
+  }
+  if (yaw_std_rad > kMaxYawStdRad) {
+    std::cerr << "[AccelerationYawCalibration Failed]: yaw std "
+              << yaw_std_rad / M_PI * 180.0 << " deg > "
+              << kMaxYawStdRad / M_PI * 180.0 << " deg" << std::endl;
+    return false;
+  }
+  if (!yaw_base_to_imu_positive.empty() && !yaw_base_to_imu_negative.empty()) {
+    const double positive_yaw = CircularMean(yaw_base_to_imu_positive);
+    const double negative_yaw = CircularMean(yaw_base_to_imu_negative);
+    const double direction_diff = AngleDistance(positive_yaw, negative_yaw);
+    if (direction_diff > kMaxDirectionDiffRad) {
+      std::cerr << "[AccelerationYawCalibration Failed]: positive/negative yaw "
+                   "diff "
+                << direction_diff / M_PI * 180.0 << " deg > "
+                << kMaxDirectionDiffRad / M_PI * 180.0 << " deg"
+                << std::endl;
+      return false;
+    }
+  } else {
+    std::cerr << "[AccelerationYawCalibration Failed]: both positive and "
+                 "negative acceleration samples are required."
+              << std::endl;
+    return false;
+  }
+
+  const double yaw_imu_to_base_rad = NormalizeAngle(-yaw_base_to_imu_rad);
+  const double yaw_imu_to_base_degree = yaw_imu_to_base_rad / M_PI * 180.0;
+  const double yaw_base_to_imu_degree = yaw_base_to_imu_rad / M_PI * 180.0;
+
+  calib_result_.RPY_offset_degree(0) = 0;
+  calib_result_.RPY_offset_degree(1) = 0;
+  calib_result_.RPY_offset_degree(2) = yaw_imu_to_base_degree;
+  calib_result_.RPY_offset_rad(0) = 0;
+  calib_result_.RPY_offset_rad(1) = 0;
+  calib_result_.RPY_offset_rad(2) = yaw_imu_to_base_rad;
+
+  std::cout << "\nAcceleration yaw calibration result:\n";
+  std::cout << "  mode: "
+            << (use_gravity_aligned ? "gravity_aligned" : "static_mean_xy")
+            << std::endl;
+  std::cout << "  static_sample_num: " << static_sample_num << std::endl;
+  std::cout << "  valid_sample_num: " << yaw_base_to_imu_samples.size()
+            << std::endl;
+  std::cout << "  positive_sample_num: " << positive_sample_num << std::endl;
+  std::cout << "  negative_sample_num: " << negative_sample_num << std::endl;
+  std::cout << "  mean_horizontal_acc: " << mean_horizontal_acc << " m/s^2"
+            << std::endl;
+  std::cout << "  horizontal_acc_range: [" << kMinHorizontalAccel << ", "
+            << kMaxHorizontalAccel << "] m/s^2" << std::endl;
+  std::cout << "  max_gyro_norm: " << kMaxGyroNorm << " rad/s" << std::endl;
+  if (use_gravity_aligned) {
+    std::cout << "  gravity_static_mean: " << acc_static_mean.transpose()
+              << std::endl;
+    std::cout << "  horizontal_x: " << horizontal_x.transpose() << std::endl;
+    std::cout << "  horizontal_y: " << horizontal_y.transpose() << std::endl;
+  }
+  std::cout << "  yaw_std: " << yaw_std_rad / M_PI * 180.0 << " deg"
+            << std::endl;
+  std::cout << "  yaw_base_to_imu_rad: " << yaw_base_to_imu_rad << std::endl;
+  std::cout << "  yaw_base_to_imu_degree: " << yaw_base_to_imu_degree
+            << std::endl;
+  std::cout << "  yaw_imu_to_base_rad: " << yaw_imu_to_base_rad << std::endl;
+  std::cout << "  yaw_imu_to_base_degree: " << yaw_imu_to_base_degree
+            << std::endl;
+
+  this->WriteToCsv();
   return true;
 }
 

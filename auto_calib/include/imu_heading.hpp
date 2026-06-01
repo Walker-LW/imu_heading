@@ -52,13 +52,17 @@ public:
   ~ImuHeading() {}
 
   /*
-   * @brief Calib Imu Heading roll,pith,yaw offset using method 1/2
-   * @param method_id[in] 1:straight drive, 2:arbitrary drive
+   * @brief Calib Imu Heading roll,pith,yaw offset using method 1/2/3/4
+   * @param method_id[in] 1:straight drive, 2:arbitrary drive,
+   *                      3:acceleration yaw calibration,
+   *                      4:gravity-aligned acceleration yaw calibration
    * @return false if calibration failure
    */
   bool Calibrate(int method_id);
   bool StraightHeading();
   bool FreeHeading();
+  bool AccelerationYawCalibration();
+  bool AccelerationYawCalibrationGravityAligned();
 
   // apply sppech to evaluate accuracy
   void SpeedEvaluate(const std::vector<int> &inliner_idx,
@@ -101,12 +105,15 @@ private:
                    std::vector<std::vector<int>> &lines_idx);
 
   bool WriteToCsv();
+  bool RunAccelerationYawCalibration(bool use_gravity_aligned);
 
 private:
   std::string input_csv_path_;
   std::string output_dir_;
   // method_id = 1: straight drive
   // method_id = 2: arbitrary drive
+  // method_id = 3: acceleration yaw calibration
+  // method_id = 4: gravity-aligned acceleration yaw calibration
   int method_id_;
   HeadingResult calib_result_;
 };
