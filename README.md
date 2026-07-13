@@ -34,3 +34,4 @@ run command:
 - **Imu heading calibration:** The imu heading angle is obtained by the registration calculation of GPS trajectory and imu data.
 
 - **Imu heading evaluation:** Speed projection verification of imu through the calibrated heading angle of imu.
+- <data_dir>为./data 会自动找对应的输入文件

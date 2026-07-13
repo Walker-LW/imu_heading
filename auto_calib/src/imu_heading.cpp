@@ -70,14 +70,18 @@ double CircularStd(const std::vector<double> &angles, double mean) {
   return sqrt(square_sum / static_cast<double>(angles.size()));
 }
 
-void ParseAccelSign(const std::string &input, int &sign) {
-  const double value = std::stod(input);
-  if (value > 0.5) {
-    sign = 1;
-  } else if (value < -0.5) {
-    sign = -1;
+// Classify vehicle speed (m/s) into motion direction:
+//   vehicle_speed >  0.5 m/s → forward  (1)
+//   vehicle_speed < -0.5 m/s → backward (-1)
+//   otherwise                → stationary (0)
+void ClassifyMotionDirection(const std::string &input, int &motion) {
+  const double vehicle_speed = std::stod(input);
+  if (vehicle_speed > 0.5) {
+    motion = 1;
+  } else if (vehicle_speed < -0.5) {
+    motion = -1;
   } else {
-    sign = 0;
+    motion = 0;
   }
 }
 
@@ -165,7 +169,7 @@ public:
 
   bool add_element(const std::string &timestamp, double ax, double ay,
                    double az, double gx, double gy, double gz,
-                   int accel_sign) {
+                   int motion_direction) {
     timestamp_data_.push_back(timestamp);
     ax_data_.push_back(ax);
     ay_data_.push_back(ay);
@@ -173,7 +177,7 @@ public:
     gx_data_.push_back(gx);
     gy_data_.push_back(gy);
     gz_data_.push_back(gz);
-    accel_sign_data_.push_back(accel_sign);
+    vehicle_speed_data_.push_back(motion_direction);
     return true;
   }
 
@@ -185,7 +189,7 @@ public:
     gx_data_.clear();
     gy_data_.clear();
     gz_data_.clear();
-    accel_sign_data_.clear();
+    vehicle_speed_data_.clear();
   }
 
   int Size() { return ax_data_.size(); }
@@ -198,7 +202,7 @@ public:
   std::vector<double> gx_data_;
   std::vector<double> gy_data_;
   std::vector<double> gz_data_;
-  std::vector<int> accel_sign_data_;
+  std::vector<int> vehicle_speed_data_;
 };
 
 bool LoadEnuCSVDatas(const std::string rawdata,
@@ -272,12 +276,12 @@ bool LoadRawImuCSVDatas(const std::string rawdata, RawImuDatas &raw_imu_datas) {
     }
 
     try {
-      int accel_sign = 0;
-      ParseAccelSign(elements[7], accel_sign);
+      int motion_direction = 0;
+      ClassifyMotionDirection(elements[7], motion_direction);
       raw_imu_datas.add_element(
           elements[0], std::stod(elements[1]), std::stod(elements[2]),
           std::stod(elements[3]), std::stod(elements[4]),
-          std::stod(elements[5]), std::stod(elements[6]), accel_sign);
+          std::stod(elements[5]), std::stod(elements[6]), motion_direction);
     } catch (const std::exception &e) {
       std::cerr << "LINE " << cnt << ": parse failed: " << e.what()
                 << " skip this line\n";
@@ -437,7 +441,7 @@ bool ImuHeading::RunAccelerationYawCalibration(bool use_gravity_aligned) {
         sqrt(csv_datas.gx_data_[i] * csv_datas.gx_data_[i] +
              csv_datas.gy_data_[i] * csv_datas.gy_data_[i] +
              csv_datas.gz_data_[i] * csv_datas.gz_data_[i]);
-    if (csv_datas.accel_sign_data_[i] == 0 && gyro_norm <= kMaxGyroNorm) {
+    if (csv_datas.vehicle_speed_data_[i] == 0 && gyro_norm <= kMaxGyroNorm) {
       static_acc_sum += Eigen::Vector3d(csv_datas.ax_data_[i],
                                         csv_datas.ay_data_[i],
                                         csv_datas.az_data_[i]);
@@ -471,8 +475,8 @@ bool ImuHeading::RunAccelerationYawCalibration(bool use_gravity_aligned) {
   double horizontal_acc_sum = 0.0;
 
   for (int i = 0; i < csv_datas.Size(); ++i) {
-    const int accel_sign = csv_datas.accel_sign_data_[i];
-    if (accel_sign == 0) {
+    const int motion_direction = csv_datas.vehicle_speed_data_[i];
+    if (motion_direction == 0) {
       continue;
     }
     const double gyro_norm =
@@ -501,7 +505,7 @@ bool ImuHeading::RunAccelerationYawCalibration(bool use_gravity_aligned) {
     }
 
     double yaw_base_to_imu = atan2(horizontal_acc_y, horizontal_acc_x);
-    if (accel_sign < 0) {
+    if (motion_direction < 0) {
       yaw_base_to_imu = NormalizeAngle(yaw_base_to_imu + M_PI);
       negative_sample_num++;
       yaw_base_to_imu_negative.push_back(yaw_base_to_imu);
